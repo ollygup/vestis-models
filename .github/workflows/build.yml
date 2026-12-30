@@ -1,0 +1,143 @@
+# Downloads the pinned model files, checks their hashes, uploads them to the "models" release
+# and replaces manifest.json with a signed manifest. Run automatically when this file changes,
+# or manually from Actions after the MODEL_SIGNING_KEY secret is set.
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/build.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  models:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.19.0
+      - name: Build and sign the models release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MODEL_SIGNING_KEY: ${{ secrets.MODEL_SIGNING_KEY }}
+        run: |
+          node --input-type=module <<'JS'
+          import { createHash, createPrivateKey, createPublicKey, sign, verify } from "node:crypto";
+
+          const TAG = "models";
+          const API = "https://api.github.com";
+          const UPLOADS = "https://uploads.github.com";
+          const HF = "https://huggingface.co";
+          const PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
+          const SOURCES = [
+            ["model.onnx", "BritishWerewolf/U-2-Netp/resolve/7112208dbac3a3642496c8d54e2f0f9bb3dc1dc8/onnx/model.onnx", "309c8469258dda742793dce0ebea8e6dd393174f89934733ecc8b14c76f4ddd8"],
+            ["vision_model_int8.onnx", "Marqo/marqo-fashionSigLIP/resolve/c56244cc94f92419e8369fa71efdaf403b124ce8/onnx/vision_model_int8.onnx", "dae6e934667af50590c3d0ca69c7b14edc71f4df1b4f670e5ba6bc623495b691"],
+            ["vision_encoder_fp16.onnx", "onnx-community/EdgeTAM-ONNX/resolve/9c77c7bff7fd0f3079585fa17af7f730ddc531ed/onnx/vision_encoder_fp16.onnx", "d8f560849085892866a5c652a600cafbbd301e11c15ff0d89c81e15fe91264ac"],
+            ["vision_encoder_fp16.onnx_data", "onnx-community/EdgeTAM-ONNX/resolve/9c77c7bff7fd0f3079585fa17af7f730ddc531ed/onnx/vision_encoder_fp16.onnx_data", "6a6741eb00b3049939675569818b207953cb13113a80ca9580c9c714d8646b38"],
+            ["prompt_encoder_mask_decoder_fp16.onnx", "onnx-community/EdgeTAM-ONNX/resolve/9c77c7bff7fd0f3079585fa17af7f730ddc531ed/onnx/prompt_encoder_mask_decoder_fp16.onnx", "f6c0e539017b05ff12cd5be869f2a125d946dee10f6e79b64a7466dfceafafb9"],
+            ["prompt_encoder_mask_decoder_fp16.onnx_data", "onnx-community/EdgeTAM-ONNX/resolve/9c77c7bff7fd0f3079585fa17af7f730ddc531ed/onnx/prompt_encoder_mask_decoder_fp16.onnx_data", "bda4d98aef24b7589313f9771c8d2d6380716a256bf5c926326eaf5054097d5b"],
+          ];
+
+          const token = process.env.GH_TOKEN;
+          const repo = process.env.GITHUB_REPOSITORY;
+          const secret = process.env.MODEL_SIGNING_KEY;
+          if (!token) throw new Error("GH_TOKEN is missing");
+          if (!repo) throw new Error("GITHUB_REPOSITORY is missing");
+          if (!secret) throw new Error("MODEL_SIGNING_KEY is missing. Add it in Settings -> Secrets and variables -> Actions.");
+
+          const headers = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "vestis-models",
+          };
+
+          async function api(path, init = {}) {
+            const response = await fetch(`${API}${path}`, { ...init, headers: { ...headers, ...init.headers } });
+            if (init.allow404 && response.status === 404) return null;
+            if (!response.ok) throw new Error(`${init.method ?? "GET"} ${path} failed: ${response.status} ${await response.text()}`);
+            return response;
+          }
+
+          async function download(name, url, expected) {
+            let failure;
+            for (let attempt = 1; attempt <= 3; attempt++) {
+              try {
+                const response = await fetch(`${HF}/${url}`, { redirect: "follow", headers: { "User-Agent": "vestis-models" } });
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const bytes = Buffer.from(await response.arrayBuffer());
+                const sha256 = createHash("sha256").update(bytes).digest("hex");
+                if (sha256 !== expected) throw new Error(`SHA-256 mismatch: ${sha256}`);
+                console.log(`checked ${name} ${bytes.length} bytes ${sha256.slice(0, 16)}`);
+                return bytes;
+              } catch (error) {
+                failure = error;
+              }
+            }
+            throw new Error(`could not download ${name}: ${failure?.message ?? failure}`);
+          }
+
+          function privateKey(text) {
+            const raw = Buffer.from(text.trim(), "base64");
+            if (raw.length !== 32) throw new Error("MODEL_SIGNING_KEY must be base64 of a 32-byte Ed25519 seed");
+            return createPrivateKey({ key: Buffer.concat([PKCS8_PREFIX, raw]), format: "der", type: "pkcs8" });
+          }
+
+          const info = await (await api(`/repos/${repo}`)).json();
+          if (info.private) throw new Error(`${repo} must be public so the app can download models without credentials`);
+
+          const downloaded = [];
+          for (const [name, url, sha256] of SOURCES) downloaded.push([name, await download(name, url, sha256)]);
+
+          const key = privateKey(secret);
+          const publicKey = createPublicKey(key);
+          const rawPublic = publicKey.export({ format: "der", type: "spki" }).subarray(-32);
+          const files = downloaded.map(([name, bytes]) => ({ name, size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") })).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+          const message = Buffer.from(`vestis-models-manifest-v1\n${files.map((file) => `${file.name}\t${file.size}\t${file.sha256}\n`).join("")}`, "utf8");
+          const signature = sign(null, message, key);
+          if (!verify(null, message, publicKey, signature)) throw new Error("the new signature does not verify");
+          const manifest = Buffer.from(`${JSON.stringify({ version: 1, files, signature: signature.toString("hex") }, null, 2)}\n`, "utf8");
+
+          let release = await (await api(`/repos/${repo}/releases/tags/${TAG}`, { allow404: true }))?.json();
+          if (!release) {
+            release = await (await api(`/repos/${repo}/releases`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ tag_name: TAG, target_commitish: process.env.GITHUB_SHA, name: "Vestis models", body: "Signed model assets for Vestis.", draft: false, prerelease: false }),
+            })).json();
+          }
+
+          async function deleteAsset(name) {
+            for (const asset of release.assets.filter((item) => item.name === name)) {
+              await api(`/repos/${repo}/releases/assets/${asset.id}`, { method: "DELETE" });
+            }
+          }
+
+          async function upload(name, bytes, type) {
+            const response = await fetch(`${UPLOADS}/repos/${repo}/releases/${release.id}/assets?name=${encodeURIComponent(name)}`, {
+              method: "POST",
+              headers: { ...headers, "Content-Type": type },
+              body: bytes,
+            });
+            if (!response.ok) throw new Error(`upload of ${name} failed: ${response.status} ${await response.text()}`);
+            console.log(`uploaded ${name} ${bytes.length} bytes`);
+          }
+
+          // Remove the old manifest before changing model files so a client never sees a manifest that does not match the assets.
+          await deleteAsset("manifest.json");
+          for (const [name, bytes] of downloaded) {
+            await deleteAsset(name);
+            await upload(name, bytes, "application/octet-stream");
+          }
+          await upload("manifest.json", manifest, "application/json");
+          console.log(`published manifest.json with ${files.length} files`);
+          console.log(`public key: ${rawPublic.toString("hex")}`);
+          JS
